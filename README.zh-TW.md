@@ -18,6 +18,8 @@
 
 加上 `--stock-table` 可使用[獨立風扇模型](docs/r720.md#independent-fan-targets)，並可選用 `--thermal-trim` 於 GPU 熱降頻時逐點調高 PWM。請保留獨立的自動模式復原機制。
 
+選用 [虛擬機每秒取樣](docs/r720.md#capture-short-thermal-events-between-polls) 並加上 `--thermal-window`，可偵測主機兩次輪詢之間的短暫熱降頻。
+
 選用的 [R720 主機控制器](r720_host.py) 在 Proxmox 讀取六個風扇的轉速，並透過 QEMU Guest Agent 監測虛擬機內的一張 V100。預設只預覽，安裝程式不會啟用此功能。請先閱讀[測試步驟與復原限制](docs/r720.md)，僅在完成校準的主機上使用由 root 管理且可信任的程式碼。
 
 ## Dashboard 預覽

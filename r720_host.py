@@ -47,10 +47,25 @@ class GuestUnavailable(Exception):
 class GuestSequence:
     """Reject replay, VM resets and stalled sensors even if QGA returns success."""
 
-    def __init__(self):
+    def __init__(self, window=False):
+        self.window = window
+        self.window_time = 0
+        self.between_polls = False
         self.boot = None
         self.last = (0, 0)
         self.good = 0
+
+    def observe_window(self, line, boot, gpu, uptime):
+        source, device, measured, limited = line.split()
+        measured, limited = float(measured), float(limited)
+        if (source != boot or device != gpu or not 0 <= uptime - measured <= 3
+                or not 0 <= limited <= measured):
+            raise GuestUnavailable("untrusted thermal history")
+        previous = self.window_time if self.boot == UUID(boot) else 0
+        if measured <= previous:
+            raise GuestUnavailable("stalled thermal history")
+        self.between_polls = previous < limited and previous > 0
+        self.window_time = measured
 
     def observe(self, boot, uptime, stamp):
         if not math.isfinite(uptime) or uptime <= 0 or abs(stamp - time.time()) > 10:
@@ -70,17 +85,26 @@ PROBE = ("cat /proc/sys/kernel/random/boot_id /proc/uptime; "
          "LC_ALL=C TZ=UTC exec /usr/bin/nvidia-smi -q -x")
 
 
+WINDOW_PROBE = "/usr/bin/head -c 256 /run/r720-thermal/latest; " + PROBE
+
+
 def guest_gpu(vm, sequence):
     try:
         result = json.loads(read("/usr/sbin/qm", "guest", "exec", str(vm), "--timeout", "4", "--",
-                                 "/bin/sh", "-ec", PROBE))
+                                 "/bin/sh", "-ec", WINDOW_PROBE if sequence.window else PROBE))
         if result["exited"] != 1 or result["exitcode"] != 0 or result.get("out-truncated"):
             raise GuestUnavailable("guest execution incomplete")
-        boot, uptime, xml = result["out-data"].split("\n", 2)
+        data = result["out-data"]
+        if sequence.window:
+            history, data = data.split("\n", 1)
+        boot, uptime, xml = data.split("\n", 2)
+        uptime = float(uptime.split()[0])
         root = ET.fromstring(xml)
         gpu, = root.findall("gpu")
         stamp = calendar.timegm(time.strptime(root.findtext("timestamp"), "%a %b %d %H:%M:%S %Y"))
-        ready = sequence.observe(UUID(boot), float(uptime.split()[0]), stamp)
+        if sequence.window:
+            sequence.observe_window(history, boot, gpu.findtext("uuid"), uptime)
+        ready = sequence.observe(UUID(boot), uptime, stamp)
     except (OSError, subprocess.SubprocessError, ET.ParseError, KeyError, TypeError,
             ValueError, IndexError, AttributeError) as error:
         raise GuestUnavailable("guest probe failed") from error
@@ -106,7 +130,7 @@ def sample(vm, sequence):
                   number(gpu.findtext("temperature/memory_temp"), " C"),
                   number(gpu.findtext("utilization/gpu_util"), " %"),
                   number(gpu.findtext("clocks/sm_clock"), " MHz"),
-                  alarm("sw_thermal_slowdown"),
+                  alarm("sw_thermal_slowdown") or sequence.between_polls,
                   any(alarm(k) for k in ("hw_slowdown", "hw_thermal_slowdown", "hw_power_brake_slowdown")))
 
 
@@ -138,7 +162,7 @@ def transition(old, new):
         read(*IPMI, *build_ipmi_speed_command({}, new).argv[1:])
 
 
-def run(vm, live, policy_factory=Boost):
+def run(vm, live, policy_factory=Boost, window=False):
     if not 100 <= vm <= 999999999 or Path("/sys/class/dmi/id/product_name").read_text().strip() != "PowerEdge R720":
         raise ValueError("invalid VM or chassis")
     if live:
@@ -147,7 +171,7 @@ def run(vm, live, policy_factory=Boost):
         request_local_auto()
         notify(b"READY=1")
     policy = policy_factory()
-    sequence = GuestSequence()
+    sequence = GuestSequence(window)
     deadline = Deadline(20)
     try:
         while True:
@@ -192,11 +216,14 @@ def main():
     parser.add_argument("--live", action="store_true", help="enable real local IPMI under systemd")
     parser.add_argument("--stock-table", type=Path, help="known AUTO observations for independent fans")
     parser.add_argument("--thermal-trim", action="store_true", help="enable optional one-point V100 corrections")
+    parser.add_argument("--thermal-window", action="store_true", help="require fresh 1 Hz guest thermal history")
     args = parser.parse_args()
+    if args.thermal_window and not args.thermal_trim:
+        parser.error("--thermal-window requires --thermal-trim")
     if args.stock_table:
         with args.stock_table.open(encoding="utf-8") as table:
             curve = StockCurve.from_csv(table)
-        run(args.vm, args.live, lambda: Channels(curve, args.thermal_trim))
+        run(args.vm, args.live, lambda: Channels(curve, args.thermal_trim), window=args.thermal_window)
     elif args.thermal_trim:
         parser.error("--thermal-trim requires --stock-table")
     else:
