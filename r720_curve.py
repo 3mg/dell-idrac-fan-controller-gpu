@@ -129,7 +129,12 @@ def validate_channels(duties):
 class Channels:
     """Track a stock reference at calibrated PWM points with a one-tick reserve."""
 
-    def __init__(self, curve, thermal_trim=False):
+    def __init__(self, curve, thermal_trim=False, trim_fans=None):
+        if trim_fans is not None and (not thermal_trim or not trim_fans
+                or any(type(i) is not int or not 1 <= i <= 6 for i in trim_fans)
+                or len(set(trim_fans)) != len(trim_fans)):
+            raise ValueError("trim requires unique fan numbers from 1 to 6")
+        self.trim_fans = frozenset(range(1, 7) if trim_fans is None else trim_fans)
         self.planner = Replica(curve, 10 if thermal_trim else 0)
         self.duty = None
         self.changed = 0
@@ -140,7 +145,7 @@ class Channels:
 
     def next(self, s, now):
         s.validate()
-        if s.core >= 84 or s.memory >= 85:
+        if s.core >= 84 or s.memory >= 85 or s.peak_alarm:
             self.duty = 100
             return 100
         if self.duty == 100:
@@ -157,7 +162,8 @@ class Channels:
                     raise ValueError("fan below stock floor")
         base = tuple(next(pwm for pwm, rpm in bands if rpm >= required + 120)
                      for bands, required in zip(BANDS, plan.floor, strict=True))
-        target = tuple(min(49, b + plan.extra) for b in base)
+        target = tuple(min(49, b + plan.extra) if i in self.trim_fans else b
+                       for i, b in enumerate(base, 1))
         if target != self.duty:
             self.changed = now
             self.duty = target

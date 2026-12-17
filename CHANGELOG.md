@@ -6,6 +6,8 @@ All notable user-facing changes to this project are documented here. The project
 
 ### Added
 
+- Optional fan selection for GPU thermal corrections. All channels retain the calibrated base and emergency protection. The guest window now records emergency peaks. Upgrade the optional guest sampler with the host. The channel trial ends after recovery.
+
 - Optional one-second guest sampling for thermal events between R720 host scans. Missing or stale history releases manual control.
 
 - Independent R720 fan calibration and optional one-point GPU thermal corrections, with isolated failure tests for both profiles.

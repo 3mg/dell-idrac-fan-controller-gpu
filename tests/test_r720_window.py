@@ -14,12 +14,12 @@ from test_r720_host import BOOT, NEW_BOOT, FANS, TEMPS, GPU, Bench, guest
 from r720_curve import Channels, Reference, StockCurve
 
 
-def packet(seq, row, boot=BOOT, live=False, uptime=None):
+def packet(seq, row, boot=BOOT, live=False, uptime=None, alarm=0):
     xml = GPU.replace("<gpu>", "<gpu><uuid>GPU-1</uuid>")
     if live:
         xml = xml.replace("Not Active", "Active", 1)
     reply = json.loads(guest(xml, boot=boot, seq=seq, uptime=uptime))
-    reply["out-data"] = row + "\n" + reply["out-data"]
+    reply["out-data"] = f"{row} {alarm}" + "\n" + reply["out-data"]
     return json.dumps(reply)
 
 
@@ -68,18 +68,38 @@ class WindowTests(unittest.TestCase):
                          [(0, "auto"), (3, "manual"), (4, "auto"), (7, "manual"), (8, "auto")])
 
     def test_guest_publishes_last_hit_and_stops_on_sampling_gap(self):
-        readings = ["GPU-1, Not Active", "GPU-1, Active", "GPU-1, Not Active", "GPU-1, Not Active"]
+        readings = ["GPU-1, Not Active, 82, 85", "GPU-1, Active, 82, 84",
+                    "GPU-1, Not Active, 82, 83", "GPU-1, Not Active, 82, 83"]
         with tempfile.TemporaryDirectory() as td:
             directory = Path(td)
             with patch.object(Path, "read_text", side_effect=[BOOT, "100", "101", "102", "108"]), \
                  patch("subprocess.check_output", side_effect=readings), patch("time.sleep"), \
                  self.assertRaisesRegex(RuntimeError, "interrupted"):
                 window.capture(directory)
-            self.assertEqual((directory / "latest").read_text(), f"{BOOT} GPU-1 102.0 101.0\n")
+            self.assertEqual((directory / "latest").read_text(), f"{BOOT} GPU-1 102.0 101.0 100.0\n")
             self.assertFalse((directory / "next").exists())
 
+    def test_transient_memory_alarm_forces_full_cooling_then_ends_session(self):
+        stock = StockCurve([Reference(22, 31, (40, 42), (4440, 4440, 4320, 5280, 6120, 6120))])
+        frames = [packet(i, f"{BOOT} GPU-1 {100+i} 0", alarm=102.5 if i >= 3 else 0)
+                  for i in range(5)]
+        bench = Bench(frames)
+        env = {"WATCHDOG_PID": str(os.getpid()), "WATCHDOG_USEC": "20000000"}
+        with patch.dict(os.environ, env), patch.object(Path, "read_text", return_value="PowerEdge R720"), \
+             patch("r720_host.read", side_effect=bench.read), patch("r720_host.notify"), \
+             patch("r720_host.request_local_auto", side_effect=bench.auto), patch("time.sleep"), \
+             patch("builtins.print"):
+            host.run(789, True, lambda: Channels(stock, True, [4, 5, 6]), window=True)
+        self.assertIn((4, 100), bench.actions)
+        self.assertEqual(bench.actions[-1], (5, "auto"))
+
+    def test_invalid_temperature_rejected_by_collector(self):
+        with patch("subprocess.check_output", return_value="GPU-1, Active, 82, 0"), \
+             patch.object(Path, "read_text", side_effect=[BOOT, "100"]), self.assertRaises(ValueError):
+            runpy.run_path(window.__file__, run_name="__main__")
+
     def test_guest_entry_stops_before_writing_an_unknown_flag(self):
-        with patch("subprocess.check_output", return_value="GPU-1, N/A"), \
+        with patch("subprocess.check_output", return_value="GPU-1, N/A, 82, 84"), \
              patch.object(Path, "read_text", side_effect=[BOOT, "100"]), self.assertRaises(KeyError):
             runpy.run_path(window.__file__, run_name="__main__")
 

@@ -80,6 +80,36 @@ class ReplicaTests(unittest.TestCase):
         self.assertIsNone(corrected.next(replace(HOT, rpm=BOOSTED), 210))
         self.assertEqual(corrected.next(COLD, 220), cold.duty)
 
+    def test_only_selected_fans_receive_the_delta_others_follow_the_host(self):
+        # Raise fan 3 by a tachometer tick to cross its next calibrated step.
+        warm = replace(self.warm, rpm=(4680, 4680, 4680, 5400, 6240, 6240))
+        ctrl = Channels(StockCurve([self.cool, warm]), True, [4, 5, 6])
+        self.assertEqual(ctrl.next(replace(HOT, thermal=True), 0), (26, 26, 26, 36, 40, 39))
+        up = replace(HOT, inlet=23, rpm=BOOSTED, thermal=True)
+        self.assertEqual(ctrl.next(up, 10), (26, 26, 27, 36, 40, 40))
+        before = ctrl.duty
+        self.assertEqual(ctrl.next(up, 20), (26, 26, 27, 37, 41, 41))
+        with patch.object(host, "read") as read:
+            host.transition(before, ctrl.duty)
+        self.assertEqual([int(x.args[-2], 16) for x in read.call_args_list], [3, 4, 5])
+        self.assertIsNone(ctrl.next(replace(up, inlet=24), 30))
+        self.assertEqual(ctrl.next(replace(HOT, thermal=True), 40), (26, 26, 26, 36, 40, 39))
+        with self.assertRaises(ValueError):
+            ctrl.next(replace(HOT, rpm=(4000, *STOCK[1:])), 50)
+
+    def test_selector_bounds_and_cli(self):
+        for ids in ([], [0], [1, 1], [True], [7]):
+            with self.assertRaises(ValueError):
+                Channels(self.curve, True, ids)
+        args = ["app", "--vm", "789", "--stock-table", "sample.csv", "--trim-fans", "4", "5", "6"]
+        with patch("sys.argv", args), patch("sys.stderr"), self.assertRaises(SystemExit):
+            host.main()
+        with patch("sys.argv", [*args, "--thermal-trim"]), \
+                patch.object(host.Path, "open", return_value=StringIO()), \
+                patch.object(StockCurve, "from_csv", return_value=self.curve), patch.object(host, "run") as call:
+            host.main()
+            self.assertEqual(call.call_args.args[2]().trim_fans, {4, 5, 6})
+
     def test_adjust_independently_for_a_higher_entry_speed(self):
         packet = replace(COLD, rpm=(4920, *STOCK[1:]))
         self.assertEqual(Channels(self.curve).next(packet, 0), (28, 26, 26, 35, 39, 38))

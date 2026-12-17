@@ -21,6 +21,7 @@ class Sample:
     mhz: int
     thermal: bool
     hardware_alarm: bool
+    peak_alarm: bool = False
 
     def validate(self):
         if len(self.rpm) != 6 or len(self.cpu) != 2:
@@ -33,7 +34,7 @@ class Sample:
                 *((x, 4000, 18000) for x in self.rpm)]:
             if type(value) is not int or not lower <= value <= upper:
                 raise ValueError("outside calibrated envelope")
-        if self.hardware_alarm is not False or type(self.thermal) is not bool:
+        if self.hardware_alarm is not False or type(self.thermal) is not bool or type(self.peak_alarm) is not bool:
             raise ValueError("GPU hardware alarm or unknown status")
 
 

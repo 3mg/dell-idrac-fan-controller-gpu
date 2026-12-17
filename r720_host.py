@@ -51,20 +51,22 @@ class GuestSequence:
         self.window = window
         self.window_time = 0
         self.between_polls = False
+        self.peak_alarm = False
         self.boot = None
         self.last = (0, 0)
         self.good = 0
 
     def observe_window(self, line, boot, gpu, uptime):
-        source, device, measured, limited = line.split()
-        measured, limited = float(measured), float(limited)
+        source, device, measured, limited, alarm = line.split()
+        measured, limited, alarm = float(measured), float(limited), float(alarm)
         if (source != boot or device != gpu or not 0 <= uptime - measured <= 3
-                or not 0 <= limited <= measured):
+                or not 0 <= limited <= measured or not 0 <= alarm <= measured):
             raise GuestUnavailable("untrusted thermal history")
         previous = self.window_time if self.boot == UUID(boot) else 0
         if measured <= previous:
             raise GuestUnavailable("stalled thermal history")
         self.between_polls = previous < limited and previous > 0
+        self.peak_alarm = 0 < previous < alarm
         self.window_time = measured
 
     def observe(self, boot, uptime, stamp):
@@ -131,7 +133,8 @@ def sample(vm, sequence):
                   number(gpu.findtext("utilization/gpu_util"), " %"),
                   number(gpu.findtext("clocks/sm_clock"), " MHz"),
                   alarm("sw_thermal_slowdown") or sequence.between_polls,
-                  any(alarm(k) for k in ("hw_slowdown", "hw_thermal_slowdown", "hw_power_brake_slowdown")))
+                  any(alarm(k) for k in ("hw_slowdown", "hw_thermal_slowdown", "hw_power_brake_slowdown")),
+                  sequence.peak_alarm)
 
 
 def notify(payload):
@@ -199,7 +202,7 @@ def run(vm, live, policy_factory=Boost, window=False):
             if s is not None:
                 print(json.dumps(dict(**asdict(s), previous=old, requested=target, live=live,
                                       guest_ready=ready)), flush=True)
-            if not live:
+            if not live or (old == 100 and target is None and isinstance(policy, Channels)):
                 return
             notify(b"WATCHDOG=1")
             # The first tachometer read used to start only 1 s after a write.
@@ -217,13 +220,18 @@ def main():
     parser.add_argument("--stock-table", type=Path, help="known AUTO observations for independent fans")
     parser.add_argument("--thermal-trim", action="store_true", help="enable optional one-point V100 corrections")
     parser.add_argument("--thermal-window", action="store_true", help="require fresh 1 Hz guest thermal history")
+    parser.add_argument("--trim-fans", nargs="+", type=int, choices=range(1, 7), metavar="N",
+                        help="one-based numbers that receive GPU corrections (default: all)")
     args = parser.parse_args()
+    if args.trim_fans and (not args.thermal_trim or len(set(args.trim_fans)) != len(args.trim_fans)):
+        parser.error("--trim-fans requires --thermal-trim and distinct fan numbers")
     if args.thermal_window and not args.thermal_trim:
         parser.error("--thermal-window requires --thermal-trim")
     if args.stock_table:
         with args.stock_table.open(encoding="utf-8") as table:
             curve = StockCurve.from_csv(table)
-        run(args.vm, args.live, lambda: Channels(curve, args.thermal_trim), window=args.thermal_window)
+        run(args.vm, args.live, lambda: Channels(curve, args.thermal_trim, args.trim_fans),
+            window=args.thermal_window)
     elif args.thermal_trim:
         parser.error("--thermal-trim requires --stock-table")
     else:
