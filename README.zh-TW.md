@@ -176,6 +176,14 @@ Web service 不提供 authentication 或 TLS，請勿直接暴露於不受信任
 
 部署前請完整閱讀 [Security Policy](SECURITY.md) 與 [硬體相容性標準](COMPATIBILITY.md)。
 
+### 使用獨立程序監督控制器
+
+選用的[監督模組](safety_guard.py)會區分正常閒置與故障。驅動程式必須先驗證所有感測器，才可傳回 `Action.IDLE`。閒置時只要求一次自動模式，獨立回讀確認成功後才可再次調節。故障、逾時、復原未確認或重複樣本都會鎖定控制，必須重新啟動。指令成功本身無法確認實際模式。
+
+[Linux 演練工具](recovery_drill.py)會建立拋棄式訊號發送程序與獨立監督程序。在原始碼目錄執行 `python3 recovery_drill.py freeze` 或 `python3 recovery_drill.py death` 可模擬暫停或結束該程序。預設不傳送 IPMI 指令。只有明確指定 `--request-local-auto` 才會透過本機 IPMI 驅動程式要求自動模式，並可能需要權限。請僅在相容、有人監看的主機且無其他控制器運作時使用此選項。演練工具無法設定風扇轉速或啟用手動控制。
+
+標準服務與安裝程式不會自動啟用監督程序。監督程序、BMC 或主機故障仍可能導致無法復原。
+
 ## 與 upstream 的關係
 
 本 repository 源自 [nmaggioni/r710-fan-controller](https://github.com/nmaggioni/r710-fan-controller)。Upstream 建立了 CPU-core-based IPMI 風扇控制方法、遠端／多主機操作、設定及 shutdown recovery，成為本專案持續發展的基礎。

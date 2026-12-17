@@ -176,6 +176,14 @@ The Web service has no authentication or TLS. Do not expose it directly to an un
 
 Read the full [Security Policy](SECURITY.md) and [hardware compatibility criteria](COMPATIBILITY.md) before deployment.
 
+### Supervising a controller in a separate process
+
+The optional [guard](safety_guard.py) separates a healthy idle period from a fault. The driver validates every sensor before returning `Action.IDLE`. This releases manual control once and allows a new request only after independent automatic-mode readback. A fault, timeout, unconfirmed restoration or replayed sample locks out further requests until restart. A command acknowledgement alone cannot confirm the mode.
+
+The [Linux drill](recovery_drill.py) runs a disposable sender and a separate supervisor. From a source checkout, run `python3 recovery_drill.py freeze` or `python3 recovery_drill.py death` to simulate recovery. The positional argument selects the failure of the disposable process. The default drill sends no IPMI command. Only the explicit flag `--request-local-auto` sends a request for automatic mode through the local IPMI driver and may require privileges. Use that flag only on a compatible, supervised host where no other controller is active. The drill cannot set fan speeds or enable manual control.
+
+These tools are opt-in. The standard daemon and installer do not activate a supervisor. Losing the supervisor, BMC or host still prevents reliable recovery.
+
 ## Relationship to upstream
 
 This repository originated from [nmaggioni/r710-fan-controller](https://github.com/nmaggioni/r710-fan-controller). The upstream project established the CPU-core-based IPMI fan-control approach, remote/multi-host operation, configuration, and shutdown recovery on which this project was built.

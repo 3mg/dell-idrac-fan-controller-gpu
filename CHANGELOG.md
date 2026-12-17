@@ -4,6 +4,10 @@ All notable user-facing changes to this project are documented here. The project
 
 ## [Unreleased]
 
+### Added
+
+- Optional supervisor primitives with separate idle and latched fault handling, monotonic deadlines, and a Linux recovery drill that defaults to simulation.
+
 ## [1.1.0] - 2026-08-13
 
 ### Added
