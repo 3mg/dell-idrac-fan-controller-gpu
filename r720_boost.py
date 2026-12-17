@@ -22,6 +22,12 @@ class Sample:
     thermal: bool
     hardware_alarm: bool
     peak_alarm: bool = False
+    memory_event: str = "unmonitored"
+    peak_reason: str = "none"
+
+    @property
+    def memory_hot(self):
+        return self.memory >= 85 or self.memory_event in ("peak", "sustained")
 
     def validate(self):
         if len(self.rpm) != 6 or len(self.cpu) != 2:
@@ -34,6 +40,8 @@ class Sample:
                 *((x, 4000, 18000) for x in self.rpm)]:
             if type(value) is not int or not lower <= value <= upper:
                 raise ValueError("outside calibrated envelope")
+        if self.memory_event not in ("unmonitored", "clear", "peak", "sustained"):
+            raise ValueError("unknown memory event")
         if self.hardware_alarm is not False or type(self.thermal) is not bool or type(self.peak_alarm) is not bool:
             raise ValueError("GPU hardware alarm or unknown status")
 

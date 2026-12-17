@@ -14,16 +14,50 @@ from test_r720_host import BOOT, NEW_BOOT, FANS, TEMPS, GPU, Bench, guest
 from r720_curve import Channels, Reference, StockCurve
 
 
-def packet(seq, row, boot=BOOT, live=False, uptime=None, alarm=0):
+def packet(seq, row, boot=BOOT, live=False, uptime=None, alarm=0, hot=0, wide=0):
     xml = GPU.replace("<gpu>", "<gpu><uuid>GPU-1</uuid>")
     if live:
         xml = xml.replace("Not Active", "Active", 1)
     reply = json.loads(guest(xml, boot=boot, seq=seq, uptime=uptime))
-    reply["out-data"] = f"{row} {alarm}" + "\n" + reply["out-data"]
+    reason = "memory" if alarm else "none"
+    reply["out-data"] = f"{row} {hot} {wide} {alarm} {reason}" + "\n" + reply["out-data"]
     return json.dumps(reply)
 
 
 class WindowTests(unittest.TestCase):
+    def test_sampling_windows_and_critical_causes(self):
+        h = window.HeatHistory()
+        for i, t in enumerate([85, 84, 85, 84, 85], 1):
+            h.record(i, 82, t)
+            self.assertEqual(h.wide, 0 if i < 5 else 5)
+        self.assertEqual((h.alarm, h.reason), (0, "none"))
+        for i in range(6, 12):
+            h.record(i, 82, 85)
+        self.assertEqual(h.alarm, 0)
+        h.record(12, 82, 85)
+        self.assertEqual((h.alarm, h.reason), (12, "persistent"))
+        h.record(13, 82, 86)
+        self.assertEqual((h.alarm, h.reason), (13, "memory"))
+        h.record(14, 84, 83)
+        self.assertEqual((h.alarm, h.reason), (14, "core"))
+        for i in range(15, 30):
+            h.record(i, 82, 83)
+        h.record(30, 82, 85)
+        self.assertEqual((h.hot, h.wide, h.alarm), (30, 13, 14))
+
+    def test_between_poll_severity_and_deduplication(self):
+        gate = host.GuestSequence(True)
+        for i, hot, wide, expected in [(0, 0, 0, "clear"), (1, 100.5, 0, "peak"),
+                                       (2, 102, 102, "sustained"), (3, 102, 102, "clear")]:
+            reply = packet(i, f"{BOOT} GPU-1 {100+i} 0", hot=hot, wide=wide)
+            with patch("r720_host.read", side_effect=[FANS, TEMPS, reply]):
+                _, sample = host.sample(789, gate)
+            self.assertEqual(sample.memory_event, expected)
+            self.assertFalse(sample.peak_alarm)
+        for line in ("100 0 0", "100 0 100 101 0 none", "100 0 0 0 99 none", "100 0 0 0 0 core"):
+            with self.assertRaises((ValueError, host.GuestUnavailable)):
+                gate.observe_window(f"{BOOT} GPU-1 {line}", BOOT, "GPU-1", 100)
+
     def test_flag_between_scans_counted_once_and_live_alarm_still_works(self):
         sequence = host.GuestSequence(window=True)
         for t, last, expected in [(100, 0, False), (107, 103, True), (114, 103, False), (121, 103, True)]:
@@ -76,10 +110,10 @@ class WindowTests(unittest.TestCase):
                  patch("subprocess.check_output", side_effect=readings), patch("time.sleep"), \
                  self.assertRaisesRegex(RuntimeError, "interrupted"):
                 window.capture(directory)
-            self.assertEqual((directory / "latest").read_text(), f"{BOOT} GPU-1 102.0 101.0 100.0\n")
+            self.assertEqual((directory / "latest").read_text(), f"{BOOT} GPU-1 102.0 101.0 100.0 0.0 0.0 none\n")
             self.assertFalse((directory / "next").exists())
 
-    def test_transient_memory_alarm_forces_full_cooling_then_ends_session(self):
+    def test_critical_memory_alarm_forces_full_cooling_then_ends_session(self):
         stock = StockCurve([Reference(22, 31, (40, 42), (4440, 4440, 4320, 5280, 6120, 6120))])
         frames = [packet(i, f"{BOOT} GPU-1 {100+i} 0", alarm=102.5 if i >= 3 else 0)
                   for i in range(5)]

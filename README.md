@@ -16,11 +16,11 @@ The controller supports CPU sensors, NVIDIA and AMD GPU sensors, VM GPU polling 
 
 ## R720 cooling trial
 
-Select the [independent fan model](docs/r720.md#independent-fan-targets) with `--stock-table`. The optional `--thermal-trim` adds a single PWM point on software thermal limiting. Keep a separate AUTO recovery path.
+Select the [independent fan model](docs/r720.md#independent-fan-targets) with `--stock-table`. The optional `--thermal-trim` begins increasing airflow at 78 °C core or 80 °C HBM. It logs software thermal limiting for comparison. Keep a separate AUTO recovery path.
 
-Use `--thermal-trim --trim-fans 4 5 6` to add corrections to those fans only. All six follow their own base and emergency cooling still acts on every fan. Update the optional guest sampler together with the host.
+Use `--thermal-trim --trim-fans 4 5 6` to apply ordinary temperature corrections to that group. All six follow their own base and emergency cooling still acts on every fan. Update the optional guest sampler together with the host.
 
-Add [one-second guest sampling](docs/r720.md#capture-short-thermal-events-between-polls) with `--thermal-window` to catch short slowdowns between host scans.
+Add [one-second guest sampling](docs/r720.md#capture-short-thermal-events-between-polls) with `--thermal-window` to detect short peaks between host scans. Sustained memory heat escalates cooling across the chassis.
 
 The optional [R720 host controller](r720_host.py) reads six tachometers on Proxmox and one guest V100 through the QEMU guest agent. It runs in preview mode by default. The regular installer leaves it disabled. Use only a trusted, root-owned checkout on a calibrated host. Read the [trial procedure and recovery limits](docs/r720.md) first.
 

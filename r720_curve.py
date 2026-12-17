@@ -1,5 +1,6 @@
 """Estimate six AUTO fan targets from known stock observations. No hardware I/O."""
 
+from collections import deque
 import csv
 from dataclasses import dataclass
 import math
@@ -64,28 +65,42 @@ class StockCurve:
 
 
 class ThermalTrim:
-    """Add one PWM point on thermal limiting. Keep the gain across brief pauses."""
+    """Track core and HBM temperatures. Slowdown flags are diagnostic only."""
+
+    # Each point corresponds to one additional degree above either start.
+    steps = (1, 3, 5, 7, 10)
 
     def __init__(self, max_extra: int):
-        if type(max_extra) is not int or not 0 <= max_extra <= 100:
+        if type(max_extra) is not int or not 0 <= max_extra <= self.steps[-1]:
             raise ValueError("invalid thermal trim limit")
         self.limit = max_extra
         self.extra = 0
-        self.last = self.changed = self.limited = None
+        self.last = self.changed = self.cool_since = None
 
-    def next(self, thermal, now):
-        if type(thermal) is not bool or not math.isfinite(now) or (
-                self.last is not None and not 0 < now - self.last < 20):
+    def target(self, level):
+        return 0 if level < 0 else min(self.limit, self.steps[min(level, len(self.steps) - 1)])
+
+    def next(self, s: Sample, now):
+        if not math.isfinite(now) or (self.last is not None and not 0 < now - self.last < 20):
             raise ValueError("invalid thermal observation")
         self.last = now
-        if thermal:
-            self.limited = now
-            if self.changed is None or now - self.changed >= 20:
-                self.extra = min(self.limit, self.extra + 1)
+        level = max(s.core - 78, s.memory - 80)
+        if s.memory_hot:
+            level = max(level, 5)
+        if self.extra > self.target(level + 1):
+            # One degree of hysteresis, then 90 continuous seconds per point.
+            if self.cool_since is None:
+                self.cool_since = now
+            elif now - self.cool_since >= 90:
+                self.extra -= 1
+                self.cool_since = self.changed = now
+        else:
+            self.cool_since = None
+            interval = 10 if level >= 3 else 20
+            if self.extra < self.target(level) and (
+                    s.memory_hot or self.changed is None or now - self.changed >= interval):
+                self.extra += 1
                 self.changed = now
-        elif self.extra and now - max(self.changed, self.limited) >= 90:
-            self.extra -= 1
-            self.changed = now
         return self.extra
 
 
@@ -108,7 +123,7 @@ class Replica:
             self.entry = s.rpm
         expected, upper = baseline
         floor = tuple(max(a, b) for a, b in zip(self.entry, upper, strict=True))
-        return Target(expected, floor, self.trim.next(s.thermal, now))
+        return Target(expected, floor, self.trim.next(s, now))
 
 # Lowest measured RPM at each PWM setting. Use the same physical layout only.
 BANDS = (
@@ -120,8 +135,14 @@ BANDS = (
     ((38, 6240), (39, 6480), (40, 6600), (42, 6960), (45, 7440)),
 )
 
-def validate_channels(duties):
-    if len(duties) != 6 or any(type(d) is not int or not bands[0][0] <= d <= 49
+# Conservative lower bounds observed on this chassis for high-airflow trials.
+HIGH_BANDS = ((50, 8040), (55, 8520), (60, 9000), (65, 9720), (66, 9840))
+
+
+def validate_channels(duties, *, extended=False):
+    # The standard profile retains its original acoustic ceiling.
+    maximum = 66 if extended else 49
+    if len(duties) != 6 or any(type(d) is not int or not bands[0][0] <= d <= maximum
                                 for bands, d in zip(BANDS, duties, strict=True)):
         raise ValueError("outside permitted channel range")
 
@@ -129,7 +150,10 @@ def validate_channels(duties):
 class Channels:
     """Track a stock reference at calibrated PWM points with a one-tick reserve."""
 
-    def __init__(self, curve, thermal_trim=False, trim_fans=None):
+    def __init__(self, curve, thermal_trim=False, trim_fans=None, hot_pwm=None):
+        if hot_pwm is not None and (not thermal_trim or type(hot_pwm) is not int or not 50 <= hot_pwm <= 66):
+            raise ValueError("invalid maximum for supervised calibration")
+        self.hot_pwm = hot_pwm
         if trim_fans is not None and (not thermal_trim or not trim_fans
                 or any(type(i) is not int or not 1 <= i <= 6 for i in trim_fans)
                 or len(set(trim_fans)) != len(trim_fans)):
@@ -137,15 +161,20 @@ class Channels:
         self.trim_fans = frozenset(range(1, 7) if trim_fans is None else trim_fans)
         self.planner = Replica(curve, 10 if thermal_trim else 0)
         self.duty = None
-        self.changed = 0
+        self.history = deque()
+        self.wide_until = None
 
     def release(self):
         self.duty = None
+        self.history.clear()
+        self.wide_until = None
         self.planner = Replica(self.planner.curve, self.planner.trim.limit)
 
     def next(self, s, now):
         s.validate()
-        if s.core >= 84 or s.memory >= 85 or s.peak_alarm:
+        adaptive = self.planner.trim.limit and s.memory_event != "unmonitored"
+        if (s.core >= 84 or s.memory >= 86 or s.peak_alarm
+                or (s.memory_hot and (not adaptive or self.duty == 100))):
             self.duty = 100
             return 100
         if self.duty == 100:
@@ -155,16 +184,40 @@ class Channels:
         if plan is None or max(plan.floor) > 6240:
             return self.release()
         if self.duty is not None:
+            # A rapid correction must not restart the tachometer grace period.
+            while len(self.history) > 1 and self.history[1][0] <= now - 15:
+                self.history.popleft()
+            settled = self.history[0][0] <= now - 15
+            minimum = map(min, zip(*(duties for _, duties in self.history)))
             for rpm, start, required, bands, pwm in zip(
-                    s.rpm, self.planner.entry, plan.floor, BANDS, self.duty, strict=True):
-                expected = max(speed for setting, speed in bands if setting <= pwm)
-                if rpm < start or (now - self.changed >= 15 and rpm < max(required, expected - 240)):
+                    s.rpm, self.planner.entry, plan.floor, BANDS, minimum, strict=True):
+                expected = max(speed for setting, speed in bands + HIGH_BANDS if setting <= pwm)
+                if rpm < start or (settled and rpm < max(required, expected - 240)):
                     raise ValueError("fan below stock floor")
         base = tuple(next(pwm for pwm, rpm in bands if rpm >= required + 120)
                      for bands, required in zip(BANDS, plan.floor, strict=True))
-        target = tuple(min(49, b + plan.extra) if i in self.trim_fans else b
-                       for i, b in enumerate(base, 1))
+
+        def corrected(i, b):
+            if i not in self.trim_fans:
+                return b
+            if self.hot_pwm is None:
+                return min(49, b + plan.extra)
+            # Map the ten temperature steps to the measured per-fan span.
+            want = b + ((self.hot_pwm - b) * plan.extra + 9) // 10
+            return max(want, self.duty[i - 1] - 1) if self.duty else want
+
+        target = tuple(corrected(i, b) for i, b in enumerate(base, 1))
+        if s.memory_event == "sustained":
+            self.wide_until = now + 30
+        if self.wide_until is not None:
+            if now < self.wide_until or s.memory_hot:
+                target = tuple(self.hot_pwm or min(49, max(40, b + 10)) for b in base)
+            else:
+                eased = tuple(max(want, current - 1) for want, current in zip(target, self.duty, strict=True))
+                if eased == target:
+                    self.wide_until = None
+                target = eased
         if target != self.duty:
-            self.changed = now
+            self.history.append((now, target))
             self.duty = target
         return target

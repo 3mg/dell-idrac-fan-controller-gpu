@@ -15,6 +15,52 @@ class ReplicaTests(unittest.TestCase):
         self.warm = Reference(23, 33, (49, 48), (4680, 4680, 4560, 5400, 6240, 6240))
         self.curve = StockCurve([self.cool, self.warm])
 
+    def test_short_memory_peaks_accelerate_only_selected_channels(self):
+        ctrl = Channels(self.curve, True, [4, 5, 6])
+        first = replace(COLD, core=78, memory_event="clear")
+        self.assertEqual(ctrl.next(first, 0), (26, 26, 26, 36, 40, 39))
+        live = replace(first, rpm=BOOSTED, memory=85)
+        self.assertEqual(ctrl.next(live, 7), (26, 26, 26, 37, 41, 40))
+        history = replace(first, rpm=BOOSTED, memory_event="peak", thermal=False)
+        self.assertEqual(ctrl.next(history, 14), (26, 26, 26, 38, 42, 41))
+        self.assertEqual(ctrl.next(replace(first, rpm=BOOSTED), 21), (26, 26, 26, 38, 42, 41))
+
+    def test_sustained_event_holds_all_channels_then_returns_to_selection(self):
+        ctrl = Channels(self.curve, True, [4, 5, 6])
+        group = (40, 40, 40, 45, 49, 48)
+        self.assertEqual(ctrl.next(replace(HOT, memory_event="sustained"), 0), group)
+        recovered = replace(COLD, memory_event="clear", rpm=(7440,)*6)
+        for t in (10, 20, 29):
+            self.assertEqual(ctrl.next(recovered, t), group)
+        self.assertEqual(ctrl.next(replace(recovered, memory=85), 36), group)
+        previous = group
+        for t in range(43, 275, 7):
+            now = ctrl.next(recovered, t)
+            self.assertTrue(all(0 <= old - new <= 1 for old, new in zip(previous, now)))
+            previous = now
+        self.assertIsNone(ctrl.wide_until)
+        self.assertEqual(previous, (26, 26, 26, 35, 39, 38))
+
+    def test_frequent_increases_do_not_hide_a_stuck_fan(self):
+        ctrl = Channels(self.curve, True, [4, 5, 6])
+        hot = replace(HOT, memory_event="peak")
+        ctrl.next(hot, 0)
+        stuck = replace(hot, rpm=(4800, 4800, 4680, 6000, 6600, 6480))
+        for t in (7, 14, 21, 28):
+            ctrl.next(stuck, t)
+        with self.assertRaisesRegex(ValueError, "below stock"):
+            ctrl.next(stuck, 35)
+
+    def test_escalation_has_priority_and_monitoring_is_required(self):
+        for packet in (replace(HOT, core=84), replace(HOT, memory=86),
+                       replace(HOT, peak_alarm=True, memory_event="sustained")):
+            ctrl = Channels(self.curve, True, [4, 5, 6])
+            self.assertEqual(ctrl.next(packet, 0), 100)
+            self.assertEqual(ctrl.next(replace(HOT, memory=85, memory_event="clear"), 7), 100)
+            self.assertIsNone(ctrl.next(HOT, 14))
+        with self.assertRaises(ValueError):
+            ctrl.next(replace(HOT, memory_event="unknown"), 21)
+
     def test_stock_table_uses_named_channels_and_ignores_extra_columns(self):
         csv = StringIO("inlet,exhaust,cpu1,cpu2,fan1,fan2,fan3,fan4,fan5,fan6,other\n"
                        "22,31,44,42,4440,4440,4320,5280,6120,6120,25\n")
@@ -40,16 +86,37 @@ class ReplicaTests(unittest.TestCase):
                 ctl = Replica(self.curve, 4)
                 self.assertEqual(ctl.next(replace(HOT, thermal=True, rpm=BOOSTED), 0).extra, 1)
                 self.assertIsNone(ctl.next(replace(HOT, **{key: value}), 7))
-                self.assertEqual(ctl.next(HOT, 14), Target(STOCK, STOCK, 0))
+                self.assertEqual(ctl.next(COLD, 14), Target(STOCK, STOCK, 0))
 
-    def test_only_thermal_limiting_increases_trim(self):
-        ctl = Replica(self.curve, 2)
-        for sec, thermal, expected in [(0, False, 0), (7, True, 1), (20, True, 1),
-                                       (26, False, 1), (27, True, 2), (38, True, 2), (50, True, 2)]:
-            plan = ctl.next(replace(HOT, thermal=thermal), sec)
-            self.assertEqual(plan.extra, expected)
-        for sec in range(60, 241, 10):
-            self.assertEqual(ctl.next(HOT, sec).extra, 2 if sec < 140 else int(sec < 230))
+    def test_temperature_sets_target_even_if_slowdown_flag_disagrees(self):
+        for delta, points in enumerate((0, 1, 3, 5, 7, 10), start=-1):
+            for field, start in (("core", 78), ("memory", 80)):
+                with self.subTest(field=field, delta=delta):
+                    packet = replace(COLD, **{field: start + delta})
+                    normal, flagged = ThermalTrim(10), ThermalTrim(10)
+                    for t in range(0, 221, 10):
+                        actual = normal.next(packet, t)
+                        self.assertEqual(actual, flagged.next(replace(packet, thermal=True), t))
+                    self.assertEqual(actual, points)
+
+    def test_pacing_deadband_and_uninterrupted_cooling(self):
+        trim = ThermalTrim(3)
+        mild = replace(COLD, core=79)
+        for t, sample, step in [(0, mild, 1), (10, mild, 1), (20, mild, 2),
+                                (29, HOT, 2), (30, HOT, 3), (40, COLD, 3)]:
+            self.assertEqual(trim.next(sample, t), step)
+        # 78 C is only one degree below the three-point band. Start over.
+        self.assertEqual(trim.next(replace(mild, core=78), 50), 3)
+        for t in range(60, 331, 10):
+            self.assertEqual(trim.next(COLD, t), 3 - (t - 60) // 90)
+
+    def test_hold_one_point_until_both_sensors_are_cool(self):
+        trim = ThermalTrim(10)
+        self.assertEqual(trim.next(replace(COLD, memory=80), 0), 1)
+        for t in range(10, 111, 10):
+            self.assertEqual(trim.next(replace(COLD, core=77, memory=79), t), 1)
+        for t in range(120, 211, 10):
+            self.assertEqual(trim.next(replace(COLD, core=76, memory=78), t), int(t < 210))
 
     def test_invalid_source_stops_the_plan(self):
         for bad in (dict(rpm=STOCK[:5]), dict(cpu=()), dict(inlet=True), dict(rpm=(3999,) * 6)):
@@ -60,11 +127,11 @@ class ReplicaTests(unittest.TestCase):
         for limit in (-1, 101, False):
             with self.assertRaises(ValueError):
                 ThermalTrim(limit)
-        for flag, t in [(None, 1), (True, float("nan")), (True, 20), (True, 0)]:
+        for t in (float("nan"), 20, 0):
             tr = ThermalTrim(2)
-            tr.next(False, 0)
+            tr.next(COLD, 0)
             with self.assertRaises(ValueError):
-                tr.next(flag, t)
+                tr.next(COLD, t)
 
     def test_baseline_and_optional_trim_on_all_six_channels(self):
         cold = Channels(self.curve)
@@ -72,7 +139,7 @@ class ReplicaTests(unittest.TestCase):
         self.assertEqual(cold.next(limited, 0), (26, 26, 26, 35, 39, 38))
         corrected = Channels(self.curve, thermal_trim=True)
         for i in range(20):
-            step = min(10, i // 2 + 1)
+            step = min(10, i + 1)
             packet = replace(limited, rpm=BOOSTED) if i else limited
             self.assertEqual(corrected.next(packet, i * 10),
                              tuple(d + step for d in cold.duty))
@@ -85,7 +152,7 @@ class ReplicaTests(unittest.TestCase):
         warm = replace(self.warm, rpm=(4680, 4680, 4680, 5400, 6240, 6240))
         ctrl = Channels(StockCurve([self.cool, warm]), True, [4, 5, 6])
         self.assertEqual(ctrl.next(replace(HOT, thermal=True), 0), (26, 26, 26, 36, 40, 39))
-        up = replace(HOT, inlet=23, rpm=BOOSTED, thermal=True)
+        up = replace(COLD, core=79, inlet=23, rpm=BOOSTED)
         self.assertEqual(ctrl.next(up, 10), (26, 26, 27, 36, 40, 40))
         before = ctrl.duty
         self.assertEqual(ctrl.next(up, 20), (26, 26, 27, 37, 41, 41))
@@ -140,6 +207,54 @@ class ReplicaTests(unittest.TestCase):
             host.transition(base, (*base[:5], 40))
             self.assertEqual(read.call_count, 1)
             self.assertEqual(read.call_args.args[-2:], ("0x5", "0x28"))
+
+    def test_hot_cap_maps_temperature_to_selected_fans_and_releases_gradually(self):
+        ctrl = Channels(self.curve, True, [4, 5, 6], hot_pwm=65)
+        for t in range(0, 100, 10):
+            packet = replace(HOT, rpm=(10080,) * 6 if t else STOCK, memory_event="clear")
+            target = ctrl.next(packet, t)
+            self.assertEqual(target[:3], (26, 26, 26))
+            self.assertEqual(target[3], 35 + (t // 10 + 1) * 3)
+        self.assertEqual(target[3:], (65,) * 3)
+        wide = replace(packet, memory_event="sustained")
+        self.assertEqual(ctrl.next(wide, 100), (65,) * 6)
+        for t in range(110, 231, 10):
+            req = ctrl.next(replace(packet, core=75, memory=78), t)
+            self.assertEqual(req[3], 65 if t < 200 else {200: 64, 210: 63, 220: 62, 230: 62}[t])
+        self.assertEqual(ctrl.next(replace(packet, core=84), 240), 100)
+
+    def test_hot_cap_checks_high_tachometer_band(self):
+        ctrl = Channels(self.curve, True, [4, 5, 6], hot_pwm=66)
+        for t in range(0, 111, 10):
+            ctrl.next(replace(HOT, rpm=(10080,) * 6 if t else STOCK, memory_event="clear"), t)
+        with self.assertRaisesRegex(ValueError, "below stock"):
+            ctrl.next(replace(HOT, rpm=(10080,) * 5 + (9000,), memory_event="clear"), 120)
+
+    def test_high_flow_requires_temperature_history_and_explicit_limit(self):
+        for limit in (49, 67, 55.0, False):
+            with self.assertRaises(ValueError):
+                Channels(self.curve, True, hot_pwm=limit)
+        with self.assertRaises(ValueError):
+            Channels(self.curve, hot_pwm=66)
+        args = ["app", "--vm", "789", "--stock-table", "a", "--thermal-trim", "--hot-pwm", "65"]
+        with patch("sys.argv", args), patch("sys.stderr"), self.assertRaises(SystemExit):
+            host.main()
+        with patch("sys.argv", [*args, "--thermal-window"]), patch.object(host.Path, "open", return_value=StringIO()), \
+                patch.object(StockCurve, "from_csv", return_value=self.curve), patch.object(host, "run") as call:
+            host.main()
+        self.assertEqual(call.call_args.kwargs, {"window": True, "extended": True})
+        self.assertEqual(call.call_args.args[2]().hot_pwm, 65)
+
+    def test_higher_calibration_band_requires_explicit_opt_in(self):
+        target = (26, 26, 26, 66, 66, 66)
+        with patch.object(host, "read") as read:
+            with self.assertRaises(ValueError):
+                host.transition(None, target)
+            with self.assertRaises(ValueError):
+                host.transition(None, (*target[:-1], 67), extended=True)
+            read.assert_not_called()
+            host.transition(None, target, extended=True)
+            self.assertEqual(read.call_count, 7)
 
     def test_only_stock_profile_accepts_thermal_trim_option(self):
         with patch("sys.argv", ["app", "--vm", "789", "--thermal-trim"]), \

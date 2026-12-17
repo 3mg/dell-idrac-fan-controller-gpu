@@ -52,21 +52,29 @@ class GuestSequence:
         self.window_time = 0
         self.between_polls = False
         self.peak_alarm = False
+        self.memory_event = "unmonitored"
+        self.peak_reason = "none"
         self.boot = None
         self.last = (0, 0)
         self.good = 0
 
     def observe_window(self, line, boot, gpu, uptime):
-        source, device, measured, limited, alarm = line.split()
-        measured, limited, alarm = float(measured), float(limited), float(alarm)
+        source, device, measured, limited, hot, wide, alarm, reason = line.split()
+        measured, limited, hot, wide, alarm = map(float, (measured, limited, hot, wide, alarm))
         if (source != boot or device != gpu or not 0 <= uptime - measured <= 3
-                or not 0 <= limited <= measured or not 0 <= alarm <= measured):
+                or not 0 <= limited <= measured or not 0 <= wide <= hot <= measured
+                or not 0 <= alarm <= measured or reason not in ("none", "core", "memory", "persistent")
+                or (alarm == 0) != (reason == "none")):
             raise GuestUnavailable("untrusted thermal history")
         previous = self.window_time if self.boot == UUID(boot) else 0
         if measured <= previous:
             raise GuestUnavailable("stalled thermal history")
         self.between_polls = previous < limited and previous > 0
         self.peak_alarm = 0 < previous < alarm
+        self.memory_event = "clear"
+        if 0 < previous < hot:
+            self.memory_event = "sustained" if wide > previous else "peak"
+        self.peak_reason = reason if self.peak_alarm else "none"
         self.window_time = measured
 
     def observe(self, boot, uptime, stamp):
@@ -134,7 +142,7 @@ def sample(vm, sequence):
                   number(gpu.findtext("clocks/sm_clock"), " MHz"),
                   alarm("sw_thermal_slowdown") or sequence.between_polls,
                   any(alarm(k) for k in ("hw_slowdown", "hw_thermal_slowdown", "hw_power_brake_slowdown")),
-                  sequence.peak_alarm)
+                  sequence.peak_alarm, sequence.memory_event, sequence.peak_reason)
 
 
 def notify(payload):
@@ -143,14 +151,14 @@ def notify(payload):
         channel.sendto(payload, "\0" + address[1:] if address.startswith("@") else address)
 
 
-def transition(old, new):
+def transition(old, new, *, extended=False):
     if old == new:
         return
     if new is None:
         request_local_auto()
         return
     if isinstance(new, tuple):
-        validate_channels(new)
+        validate_channels(new, extended=extended)
     elif type(new) is not int or new not in Boost.minimum:
         raise ValueError("unapproved duty")
     if old is None:
@@ -165,7 +173,7 @@ def transition(old, new):
         read(*IPMI, *build_ipmi_speed_command({}, new).argv[1:])
 
 
-def run(vm, live, policy_factory=Boost, window=False):
+def run(vm, live, policy_factory=Boost, window=False, *, extended=False):
     if not 100 <= vm <= 999999999 or Path("/sys/class/dmi/id/product_name").read_text().strip() != "PowerEdge R720":
         raise ValueError("invalid VM or chassis")
     if live:
@@ -198,7 +206,7 @@ def run(vm, live, policy_factory=Boost, window=False):
                 policy = policy_factory()
                 target = None
             if live:
-                transition(old, target)
+                transition(old, target, extended=extended)
             if s is not None:
                 print(json.dumps(dict(**asdict(s), previous=old, requested=target, live=live,
                                       guest_ready=ready)), flush=True)
@@ -218,11 +226,15 @@ def main():
     parser.add_argument("--vm", type=int, required=True)
     parser.add_argument("--live", action="store_true", help="enable real local IPMI under systemd")
     parser.add_argument("--stock-table", type=Path, help="known AUTO observations for independent fans")
-    parser.add_argument("--thermal-trim", action="store_true", help="enable optional one-point V100 corrections")
+    parser.add_argument("--thermal-trim", action="store_true", help="enable temperature-based V100 corrections")
     parser.add_argument("--thermal-window", action="store_true", help="require fresh 1 Hz guest thermal history")
     parser.add_argument("--trim-fans", nargs="+", type=int, choices=range(1, 7), metavar="N",
                         help="one-based numbers that receive GPU corrections (default: all)")
+    parser.add_argument("--hot-pwm", type=int, choices=range(50, 67), metavar="N",
+                        help="measured high airflow cap for supervised trials (50-66)")
     args = parser.parse_args()
+    if args.hot_pwm is not None and not args.thermal_window:
+        parser.error("--hot-pwm requires --thermal-window")
     if args.trim_fans and (not args.thermal_trim or len(set(args.trim_fans)) != len(args.trim_fans)):
         parser.error("--trim-fans requires --thermal-trim and distinct fan numbers")
     if args.thermal_window and not args.thermal_trim:
@@ -230,8 +242,8 @@ def main():
     if args.stock_table:
         with args.stock_table.open(encoding="utf-8") as table:
             curve = StockCurve.from_csv(table)
-        run(args.vm, args.live, lambda: Channels(curve, args.thermal_trim, args.trim_fans),
-            window=args.thermal_window)
+        run(args.vm, args.live, lambda: Channels(curve, args.thermal_trim, args.trim_fans, args.hot_pwm),
+            window=args.thermal_window, extended=args.hot_pwm is not None)
     elif args.thermal_trim:
         parser.error("--thermal-trim requires --stock-table")
     else:
