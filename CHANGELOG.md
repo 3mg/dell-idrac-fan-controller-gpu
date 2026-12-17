@@ -6,6 +6,8 @@ All notable user-facing changes to this project are documented here. The project
 
 ### Added
 
+- Independent R720 fan calibration and optional one-point GPU thermal corrections, with isolated failure tests for both profiles.
+
 - Optional time-limited R720 trial with host-side guest freshness checks, per-fan RPM checks, systemd watchdog recovery and six isolated failure scenarios.
 
 - Optional supervisor primitives with separate idle and latched fault handling, monotonic deadlines, and a Linux recovery drill that defaults to simulation.

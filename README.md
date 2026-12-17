@@ -16,6 +16,8 @@ The controller supports CPU sensors, NVIDIA and AMD GPU sensors, VM GPU polling 
 
 ## R720 cooling trial
 
+Select the [independent fan model](docs/r720.md#independent-fan-targets) with `--stock-table`. The optional `--thermal-trim` adds a single PWM point on software thermal limiting. Keep a separate AUTO recovery path.
+
 The optional [R720 host controller](r720_host.py) reads six tachometers on Proxmox and one guest V100 through the QEMU guest agent. It runs in preview mode by default. The regular installer leaves it disabled. Use only a trusted, root-owned checkout on a calibrated host. Read the [trial procedure and recovery limits](docs/r720.md) first.
 
 ## Dashboard preview

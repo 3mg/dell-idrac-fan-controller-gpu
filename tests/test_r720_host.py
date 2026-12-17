@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import r720_host as host
+from r720_curve import Channels, Reference, StockCurve
 
 
 def rows(names, readings):
@@ -129,6 +130,16 @@ class HostTests(unittest.TestCase):
                 self.assertEqual(self.play([*warmup, fault, *reboot]),
                                  [(0, "auto"), (3, "manual"), (3, 44), (4, "auto"),
                                   (resumed, "manual"), (resumed, 44), (8, "auto")])
+
+    def test_partial_channel_write_returns_to_auto_without_writing_the_rest(self):
+        stock = StockCurve([Reference(22, 31, (40, 42), (4440, 4440, 4320, 5280, 6120, 6120))])
+        rig = Bench([guest(seq=i) for i in range(3)], fail=35)
+        self.read.side_effect = rig.read
+        self.auto.side_effect = rig.auto
+        with patch("time.sleep"), self.assertRaises(TimeoutError):
+            host.run(789, True, lambda: Channels(stock))
+        self.assertEqual([action for _, action in rig.actions],
+                         ["auto", "manual", 26, 26, 26, 35, "auto"])
 
     def test_failed_ipmi_releases_without_retrying_manual(self):
         for action in ("manual", 44):

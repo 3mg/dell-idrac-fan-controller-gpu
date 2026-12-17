@@ -4,14 +4,17 @@ import threading
 from unittest.mock import patch
 
 import r720_host as host
+from r720_curve import Channels, Reference, StockCurve
 from test_r720_host import BOOT, NEW_BOOT, FANS, TEMPS, guest, GPU
 
 
-if __name__ != "__main__" or len(sys.argv) != 2 or sys.argv[1] not in (
+if __name__ != "__main__" or len(sys.argv) != 3 or sys.argv[1] not in (
         "deadlock", "spin", "guest-hang", "guest-down", "reboot", "stale"):
     raise SystemExit("use the isolated systemd test runner")
 
-case = sys.argv[1]
+case, mode = sys.argv[1:]
+stock = StockCurve([Reference(22, 31, (40, 42), (4440, 4440, 4320, 5280, 6120, 6120))])
+controller = Channels if mode == "channels" else host.Boost
 active = False
 frame = 0
 fixed = guest()
@@ -58,11 +61,15 @@ def read(*cmd):
         active = True
         print("BOOST", frame, flush=True)
     else:
-        assert active and cmd[-1] == "0x2c"
+        assert active
+        if mode == "channels":
+            assert 0 <= int(cmd[-2], 16) < 6
+        else:
+            assert cmd[-1] == "0x2c"
     return ""
 
 
-real_read, decide = host.read, host.Boost.next
+real_read, decide = host.read, controller.next
 
 
 def decision(self, sample, now):
@@ -80,5 +87,5 @@ def decision(self, sample, now):
 
 
 with patch.object(host, "read", read), patch.object(host, "request_local_auto", auto), \
-        patch.object(host.Boost, "next", decision), patch.object(host.Path, "read_text", return_value="PowerEdge R720"):
-    host.run(789, True)
+        patch.object(controller, "next", decision), patch.object(host.Path, "read_text", return_value="PowerEdge R720"):
+    host.run(789, True, lambda: Channels(stock, True) if mode == "channels" else host.Boost())

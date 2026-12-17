@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 
 from fan_controller import build_ipmi_control_command, build_ipmi_speed_command
 from r720_boost import Boost, Sample
+from r720_curve import Channels, StockCurve, validate_channels
 from recovery_drill import request_local_auto
 from safety_guard import Deadline
 
@@ -121,14 +122,23 @@ def transition(old, new):
     if new is None:
         request_local_auto()
         return
-    if type(new) is not int or new not in Boost.minimum:
+    if isinstance(new, tuple):
+        validate_channels(new)
+    elif type(new) is not int or new not in Boost.minimum:
         raise ValueError("unapproved duty")
     if old is None:
         read(*IPMI, *build_ipmi_control_command({}, "manual").argv[1:])
-    read(*IPMI, *build_ipmi_speed_command({}, new).argv[1:])
+    if isinstance(new, tuple):
+        for index, duty in enumerate(new):
+            if isinstance(old, tuple) and duty == old[index]:
+                continue
+            command = build_ipmi_speed_command({}, duty).argv
+            read(*IPMI, *command[1:-2], hex(index), command[-1])
+    else:
+        read(*IPMI, *build_ipmi_speed_command({}, new).argv[1:])
 
 
-def run(vm, live):
+def run(vm, live, policy_factory=Boost):
     if not 100 <= vm <= 999999999 or Path("/sys/class/dmi/id/product_name").read_text().strip() != "PowerEdge R720":
         raise ValueError("invalid VM or chassis")
     if live:
@@ -136,7 +146,7 @@ def run(vm, live):
             raise RuntimeError("live operation requires the systemd watchdog")
         request_local_auto()
         notify(b"READY=1")
-    policy = Boost()
+    policy = policy_factory()
     sequence = GuestSequence()
     deadline = Deadline(20)
     try:
@@ -158,7 +168,7 @@ def run(vm, live):
             if ready or not live:
                 target = policy.next(s, finished)
             else:
-                policy = Boost()
+                policy = policy_factory()
                 target = None
             if live:
                 transition(old, target)
@@ -180,8 +190,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vm", type=int, required=True)
     parser.add_argument("--live", action="store_true", help="enable real local IPMI under systemd")
+    parser.add_argument("--stock-table", type=Path, help="known AUTO observations for independent fans")
+    parser.add_argument("--thermal-trim", action="store_true", help="enable optional one-point V100 corrections")
     args = parser.parse_args()
-    run(args.vm, args.live)
+    if args.stock_table:
+        with args.stock_table.open(encoding="utf-8") as table:
+            curve = StockCurve.from_csv(table)
+        run(args.vm, args.live, lambda: Channels(curve, args.thermal_trim))
+    elif args.thermal_trim:
+        parser.error("--thermal-trim requires --stock-table")
+    else:
+        run(args.vm, args.live)
 
 
 if __name__ == "__main__":
