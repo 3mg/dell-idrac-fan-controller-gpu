@@ -168,6 +168,9 @@ class Channels:
         self.history = deque()
         self.wide_until = None
 
+    def demand(self, sample, extra):
+        return extra
+
     def release(self):
         self.duty = None
         self.history.clear()
@@ -201,13 +204,15 @@ class Channels:
         base = tuple(next(pwm for pwm, rpm in bands if rpm >= required + 120)
                      for bands, required in zip(BANDS, plan.floor, strict=True))
 
+        extra = self.demand(s, plan.extra)
+
         def corrected(i, b):
             if i not in self.trim_fans:
                 return b
             if self.hot_pwm is None:
-                return min(49, b + plan.extra)
+                return min(49, b + extra)
             # Map the ten temperature steps to the measured per-fan span.
-            want = b + ((self.hot_pwm - b) * plan.extra + 9) // 10
+            want = b + ((self.hot_pwm - b) * extra + 9) // 10
             return max(want, self.duty[i - 1] - 1) if self.duty else want
 
         target = tuple(corrected(i, b) for i, b in enumerate(base, 1))
@@ -226,3 +231,38 @@ class Channels:
             self.history.append((now, target))
             self.duty = target
         return target
+
+
+class QuietChannels(Channels):
+    """Leave a cool chassis in AUTO and use the measured eight-step band under load."""
+
+    def __init__(self, curve):
+        super().__init__(curve, thermal_trim=True, hot_pwm=44)
+        self.cool_since = None
+
+    def demand(self, sample, extra):
+        # Keep the two reserve steps for heating near the protection thresholds.
+        if sample.core >= 83 or sample.memory >= 84 or sample.memory_hot:
+            return 10
+        # On a hot start a slow ramp from AUTO can cost two minutes.
+        if sample.core >= 81 or sample.memory >= 83:
+            return 8
+        return min(extra, 8)
+
+    def next(self, s, now):
+        s.validate()
+        if s.memory_event == "unmonitored":
+            raise ValueError("quiet mode requires fresh temperature history")
+        if self.duty != 100 and not (s.peak_alarm or s.memory_hot):
+            if self.duty is None and s.core < 78 and s.memory < 80:
+                return None
+            if s.core <= 74 and s.memory <= 76:
+                if self.cool_since is None:
+                    self.cool_since = now
+                if now - self.cool_since >= 60:
+                    return self.release()
+            else:
+                self.cool_since = None
+        else:
+            self.cool_since = None
+        return super().next(s, now)

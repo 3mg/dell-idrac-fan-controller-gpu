@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 
 from fan_controller import build_ipmi_control_command, build_ipmi_speed_command
 from r720_boost import Boost, Sample
-from r720_curve import HOT_PWM, Channels, StockCurve, validate_channels
+from r720_curve import HOT_PWM, Channels, QuietChannels, StockCurve, validate_channels
 from recovery_drill import request_local_auto
 from safety_guard import Deadline
 
@@ -232,7 +232,11 @@ def main():
                         help="one-based numbers that receive GPU corrections (default: all)")
     parser.add_argument("--hot-pwm", type=int, choices=HOT_PWM, metavar="N",
                         help="normal PWM ceiling for supervised trials (44-66)")
+    parser.add_argument("--quiet-on-demand", action="store_true",
+                        help="leave a cool chassis in AUTO and boost all fans on demand")
     args = parser.parse_args()
+    if args.quiet_on_demand and (not args.thermal_window or args.trim_fans or args.hot_pwm is not None):
+        parser.error("--quiet-on-demand requires --thermal-window and controls all six fans itself")
     if args.hot_pwm is not None and not args.thermal_window:
         parser.error("--hot-pwm requires --thermal-window")
     if args.trim_fans and (not args.thermal_trim or len(set(args.trim_fans)) != len(args.trim_fans)):
@@ -242,7 +246,13 @@ def main():
     if args.stock_table:
         with args.stock_table.open(encoding="utf-8") as table:
             curve = StockCurve.from_csv(table)
-        run(args.vm, args.live, lambda: Channels(curve, args.thermal_trim, args.trim_fans, args.hot_pwm),
+
+        def policy():
+            if args.quiet_on_demand:
+                return QuietChannels(curve)
+            return Channels(curve, args.thermal_trim, args.trim_fans, args.hot_pwm)
+
+        run(args.vm, args.live, policy,
             window=args.thermal_window, extended=args.hot_pwm is not None)
     elif args.thermal_trim:
         parser.error("--thermal-trim requires --stock-table")

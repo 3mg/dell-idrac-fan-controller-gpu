@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import r720_host as host
 
-from r720_curve import Channels, Replica, Reference, StockCurve, Target, ThermalTrim
+from r720_curve import Channels, QuietChannels, Replica, Reference, StockCurve, Target, ThermalTrim
 from test_r720_boost import BOOSTED, COLD, HOT, STOCK
 
 
@@ -14,6 +14,56 @@ class ReplicaTests(unittest.TestCase):
         self.cool = Reference(22, 31, (44, 42), STOCK)
         self.warm = Reference(23, 33, (49, 48), (4680, 4680, 4560, 5400, 6240, 6240))
         self.curve = StockCurve([self.cool, self.warm])
+
+    def test_quiet_mode_tracks_temperature_and_returns_to_real_auto(self):
+        ctrl = QuietChannels(self.curve)
+        cold = replace(COLD, memory_event="clear")
+        self.assertIsNone(ctrl.next(cold, 0))
+        hot = replace(HOT, memory_event="clear", rpm=(7680,) * 6)
+        for t in range(10, 111, 10):
+            target = ctrl.next(hot if t > 10 else replace(hot, rpm=STOCK), t)
+        self.assertEqual(target, (41, 41, 41, 43, 43, 43))
+        self.assertEqual(ctrl.next(replace(hot, core=83), 120), (44,) * 6)
+        cool = replace(cold, rpm=hot.rpm)
+        for t in (130, 140, 150, 160, 170):
+            self.assertIsNotNone(ctrl.next(cool, t))
+        self.assertEqual(ctrl.next(replace(cool, memory_event="peak"), 180), (44,) * 6)
+        for t in range(190, 250, 10):
+            self.assertIsNotNone(ctrl.next(cool, t))
+        self.assertIsNone(ctrl.next(cool, 250))
+        self.assertIsNone(ctrl.planner.entry)
+        self.assertIsNotNone(ctrl.next(replace(cold, memory=80), 260))
+
+    def test_hot_start_skips_low_steps_but_an_ordinary_start_is_gradual(self):
+        for core, memory in ((81, 80), (78, 83)):
+            ctrl = QuietChannels(self.curve)
+            packet = replace(COLD, core=core, memory=memory, memory_event="clear")
+            self.assertEqual(ctrl.next(packet, 0), (41, 41, 41, 43, 43, 43))
+            cooler = replace(packet, core=79, memory=80, rpm=BOOSTED)
+            self.assertEqual(ctrl.next(cooler, 10), (40, 40, 40, 42, 42, 42))
+        ordinary = replace(COLD, core=78, memory_event="clear")
+        self.assertEqual(QuietChannels(self.curve).next(ordinary, 0), (28, 28, 28, 36, 40, 39))
+
+    def test_idle_controller_still_honors_critical_events_and_fails_closed(self):
+        ctrl = QuietChannels(self.curve)
+        with self.assertRaisesRegex(ValueError, "history"):
+            ctrl.next(COLD, 0)
+        cold = replace(COLD, memory_event="clear")
+        self.assertEqual(ctrl.next(replace(cold, peak_alarm=True), 1), 100)
+        self.assertIsNone(ctrl.next(cold, 10))
+        self.assertEqual(ctrl.next(replace(cold, memory=84), 20), (44,) * 6)
+        self.assertEqual(ctrl.next(replace(cold, core=84), 30), 100)
+
+    def test_quiet_cli_only_accepts_supervised_six_channel_settings(self):
+        args = ["app", "--vm", "789", "--stock-table", "a", "--thermal-trim", "--quiet-on-demand"]
+        for flags in ([], ["--thermal-window", "--hot-pwm", "55"], ["--thermal-window", "--trim-fans", "1"]):
+            with patch("sys.argv", args + flags), patch("sys.stderr"), self.assertRaises(SystemExit):
+                host.main()
+        with patch("sys.argv", args + ["--thermal-window"]), patch.object(host.Path, "open", return_value=StringIO()), \
+                patch.object(StockCurve, "from_csv", return_value=self.curve), patch.object(host, "run") as call:
+            host.main()
+        self.assertIsInstance(call.call_args.args[2](), QuietChannels)
+        self.assertEqual(call.call_args.kwargs, {"window": True, "extended": False})
 
     def test_short_memory_peaks_accelerate_only_selected_channels(self):
         ctrl = Channels(self.curve, True, [4, 5, 6])
