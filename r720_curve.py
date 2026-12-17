@@ -139,6 +139,10 @@ BANDS = (
 HIGH_BANDS = ((50, 8040), (55, 8520), (60, 9000), (65, 9720), (66, 9840))
 
 
+# The lowest all-fan trial still exceeds every permitted stock base.
+HOT_PWM = range(44, 67)
+
+
 def validate_channels(duties, *, extended=False):
     # The standard profile retains its original acoustic ceiling.
     maximum = 66 if extended else 49
@@ -151,7 +155,7 @@ class Channels:
     """Track a stock reference at calibrated PWM points with a one-tick reserve."""
 
     def __init__(self, curve, thermal_trim=False, trim_fans=None, hot_pwm=None):
-        if hot_pwm is not None and (not thermal_trim or type(hot_pwm) is not int or not 50 <= hot_pwm <= 66):
+        if hot_pwm is not None and (not thermal_trim or type(hot_pwm) is not int or hot_pwm not in HOT_PWM):
             raise ValueError("invalid maximum for supervised calibration")
         self.hot_pwm = hot_pwm
         if trim_fans is not None and (not thermal_trim or not trim_fans
@@ -211,7 +215,8 @@ class Channels:
             self.wide_until = now + 30
         if self.wide_until is not None:
             if now < self.wide_until or s.memory_hot:
-                target = tuple(self.hot_pwm or min(49, max(40, b + 10)) for b in base)
+                # A quiet calibration must never reduce the standard HBM response.
+                target = tuple(max(self.hot_pwm or 0, min(49, max(40, b + 10))) for b in base)
             else:
                 eased = tuple(max(want, current - 1) for want, current in zip(target, self.duty, strict=True))
                 if eased == target:

@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 
 from fan_controller import build_ipmi_control_command, build_ipmi_speed_command
 from r720_boost import Boost, Sample
-from r720_curve import Channels, StockCurve, validate_channels
+from r720_curve import HOT_PWM, Channels, StockCurve, validate_channels
 from recovery_drill import request_local_auto
 from safety_guard import Deadline
 
@@ -230,8 +230,8 @@ def main():
     parser.add_argument("--thermal-window", action="store_true", help="require fresh 1 Hz guest thermal history")
     parser.add_argument("--trim-fans", nargs="+", type=int, choices=range(1, 7), metavar="N",
                         help="one-based numbers that receive GPU corrections (default: all)")
-    parser.add_argument("--hot-pwm", type=int, choices=range(50, 67), metavar="N",
-                        help="measured high airflow cap for supervised trials (50-66)")
+    parser.add_argument("--hot-pwm", type=int, choices=HOT_PWM, metavar="N",
+                        help="normal PWM ceiling for supervised trials (44-66)")
     args = parser.parse_args()
     if args.hot_pwm is not None and not args.thermal_window:
         parser.error("--hot-pwm requires --thermal-window")

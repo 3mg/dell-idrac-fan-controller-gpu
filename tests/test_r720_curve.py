@@ -230,8 +230,22 @@ class ReplicaTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "below stock"):
             ctrl.next(replace(HOT, rpm=(10080,) * 5 + (9000,), memory_event="clear"), 120)
 
+    def test_quiet_ceiling_never_weakens_memory_or_emergency_cooling(self):
+        for limit in (44, 47, 49):
+            with self.subTest(limit=limit):
+                ctrl = Channels(self.curve, True, hot_pwm=limit)
+                cold = replace(COLD, memory_event="clear")
+                self.assertEqual(ctrl.next(cold, 0), (26, 26, 26, 35, 39, 38))
+                hot = replace(HOT, rpm=(7920,) * 6, memory_event="clear")
+                for t in range(10, 101, 10):
+                    target = ctrl.next(hot, t)
+                self.assertEqual(target, (limit,) * 6)
+                wide = ctrl.next(replace(hot, memory_event="sustained"), 110)
+                self.assertEqual(wide, (limit, limit, limit, max(limit, 45), 49, max(limit, 48)))
+                self.assertEqual(ctrl.next(replace(hot, core=84), 120), 100)
+
     def test_high_flow_requires_temperature_history_and_explicit_limit(self):
-        for limit in (49, 67, 55.0, False):
+        for limit in (43, 67, 55.0, False):
             with self.assertRaises(ValueError):
                 Channels(self.curve, True, hot_pwm=limit)
         with self.assertRaises(ValueError):
