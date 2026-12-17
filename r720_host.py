@@ -1,0 +1,188 @@
+"""Run a calibrated R720 overlay locally, supervised by systemd. No daemon by default."""
+import argparse
+import calendar
+import math
+from uuid import UUID
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+
+from fan_controller import build_ipmi_control_command, build_ipmi_speed_command
+from r720_boost import Boost, Sample
+from recovery_drill import request_local_auto
+from safety_guard import Deadline
+
+
+IPMI = ("/usr/bin/ipmitool", "-I", "open")
+
+
+def read(*cmd):
+    return subprocess.check_output(cmd, stdin=subprocess.DEVNULL, text=True, timeout=6)
+
+
+def sensors(kind, expected):
+    lines = read(*IPMI, "sdr", "type", kind).splitlines()
+    rows = [[field.strip() for field in line.split("|")] for line in lines]
+    if any(len(r) != 5 or r[2] != "ok" for r in rows) or [r[0] for r in rows] != expected:
+        raise ValueError(f"unhealthy or unexpected {kind} inventory")
+    return [r[4] for r in rows]
+
+
+def number(value, suffix):
+    if not value.endswith(suffix) or not value.removesuffix(suffix).isdigit():
+        raise ValueError("invalid sensor value or unit")
+    return int(value.removesuffix(suffix))
+
+
+class GuestUnavailable(Exception):
+    """No trustworthy fresh guest sample. Return control before retrying."""
+
+
+class GuestSequence:
+    """Reject replay, VM resets and stalled sensors even if QGA returns success."""
+
+    def __init__(self):
+        self.boot = None
+        self.last = (0, 0)
+        self.good = 0
+
+    def observe(self, boot, uptime, stamp):
+        if not math.isfinite(uptime) or uptime <= 0 or abs(stamp - time.time()) > 10:
+            raise GuestUnavailable("guest timestamp outside the live window")
+        if self.boot != boot:
+            self.boot = boot
+            self.good = 0
+        elif uptime <= self.last[0] or stamp <= self.last[1]:
+            raise GuestUnavailable("stale guest or GPU sample")
+        self.last = uptime, stamp
+        self.good += 1
+        return self.good >= 3
+
+
+# Constant guest command. No user-supplied values pass through the shell.
+PROBE = ("cat /proc/sys/kernel/random/boot_id /proc/uptime; "
+         "LC_ALL=C TZ=UTC exec /usr/bin/nvidia-smi -q -x")
+
+
+def guest_gpu(vm, sequence):
+    try:
+        result = json.loads(read("/usr/sbin/qm", "guest", "exec", str(vm), "--timeout", "4", "--",
+                                 "/bin/sh", "-ec", PROBE))
+        if result["exited"] != 1 or result["exitcode"] != 0 or result.get("out-truncated"):
+            raise GuestUnavailable("guest execution incomplete")
+        boot, uptime, xml = result["out-data"].split("\n", 2)
+        root = ET.fromstring(xml)
+        gpu, = root.findall("gpu")
+        stamp = calendar.timegm(time.strptime(root.findtext("timestamp"), "%a %b %d %H:%M:%S %Y"))
+        ready = sequence.observe(UUID(boot), float(uptime.split()[0]), stamp)
+    except (OSError, subprocess.SubprocessError, ET.ParseError, KeyError, TypeError,
+            ValueError, IndexError, AttributeError) as error:
+        raise GuestUnavailable("guest probe failed") from error
+    if gpu.findtext("product_name") != "Tesla V100-PCIE-32GB":
+        raise ValueError("unexpected GPU")
+    return gpu, ready
+
+
+def sample(vm, sequence):
+    fan = sensors("Fan", [f"Fan{i}" for i in range(1, 7)] + ["Fan Redundancy"])
+    if fan.pop() != "Fully Redundant":
+        raise ValueError("fan redundancy lost")
+    temps = sensors("Temperature", ["Inlet Temp", "Exhaust Temp", "Temp", "Temp"])
+    inlet, exhaust, cpu1, cpu2 = (number(v, " degrees C") for v in temps)
+    gpu, ready = guest_gpu(vm, sequence)
+
+    def alarm(name):
+        flag = gpu.findtext("clocks_event_reasons/clocks_event_reason_" + name)
+        return {"Active": True, "Not Active": False}[flag]
+
+    return ready, Sample(tuple(number(v, " RPM") for v in fan), inlet, exhaust, (cpu1, cpu2),
+                  number(gpu.findtext("temperature/gpu_temp"), " C"),
+                  number(gpu.findtext("temperature/memory_temp"), " C"),
+                  number(gpu.findtext("utilization/gpu_util"), " %"),
+                  number(gpu.findtext("clocks/sm_clock"), " MHz"),
+                  alarm("sw_thermal_slowdown"),
+                  any(alarm(k) for k in ("hw_slowdown", "hw_thermal_slowdown", "hw_power_brake_slowdown")))
+
+
+def notify(payload):
+    address = os.environ["NOTIFY_SOCKET"]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+        channel.sendto(payload, "\0" + address[1:] if address.startswith("@") else address)
+
+
+def transition(old, new):
+    if old == new:
+        return
+    if new is None:
+        request_local_auto()
+        return
+    if type(new) is not int or new not in Boost.minimum:
+        raise ValueError("unapproved duty")
+    if old is None:
+        read(*IPMI, *build_ipmi_control_command({}, "manual").argv[1:])
+    read(*IPMI, *build_ipmi_speed_command({}, new).argv[1:])
+
+
+def run(vm, live):
+    if not 100 <= vm <= 999999999 or Path("/sys/class/dmi/id/product_name").read_text().strip() != "PowerEdge R720":
+        raise ValueError("invalid VM or chassis")
+    if live:
+        if os.getenv("WATCHDOG_USEC") != "20000000" or int(os.getenv("WATCHDOG_PID", "0")) != os.getpid():
+            raise RuntimeError("live operation requires the systemd watchdog")
+        request_local_auto()
+        notify(b"READY=1")
+    policy = Boost()
+    sequence = GuestSequence()
+    deadline = Deadline(20)
+    try:
+        while True:
+            start = time.monotonic()
+            try:
+                ready, s = sample(vm, sequence)
+                if time.monotonic() - start > 10:
+                    raise GuestUnavailable("sensor sweep too slow")
+            except GuestUnavailable as error:
+                if not live:
+                    raise
+                ready, s = False, None
+                sequence.good = 0
+                print("AUTO:", error, flush=True)
+            finished = time.monotonic()
+            deadline.renew(finished)
+            old = policy.duty
+            if ready or not live:
+                target = policy.next(s, finished)
+            else:
+                policy = Boost()
+                target = None
+            if live:
+                transition(old, target)
+            if s is not None:
+                print(json.dumps(dict(**asdict(s), previous=old, requested=target, live=live,
+                                      guest_ready=ready)), flush=True)
+            if not live:
+                return
+            notify(b"WATCHDOG=1")
+            # The first tachometer read used to start only 1 s after a write.
+            # Wait out the BMC refresh before enforcing the same strict floor.
+            time.sleep(6 if old != target else max(0, 7 - (time.monotonic() - start)))
+    finally:
+        if live:
+            request_local_auto()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vm", type=int, required=True)
+    parser.add_argument("--live", action="store_true", help="enable real local IPMI under systemd")
+    args = parser.parse_args()
+    run(args.vm, args.live)
+
+
+if __name__ == "__main__":
+    main()

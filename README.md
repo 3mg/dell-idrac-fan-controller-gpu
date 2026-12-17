@@ -14,6 +14,10 @@ The controller supports CPU sensors, NVIDIA and AMD GPU sensors, VM GPU polling 
 > [!CAUTION]
 > This software sends raw IPMI commands that change physical cooling and may run as root. It cannot guarantee hardware safety or compatibility. Validate it on your exact server, iDRAC firmware, GPUs, sensor commands, and sustained workload. Keep independent thermal alerts and out-of-band access available.
 
+## R720 cooling trial
+
+The optional [R720 host controller](r720_host.py) reads six tachometers on Proxmox and one guest V100 through the QEMU guest agent. It runs in preview mode by default. The regular installer leaves it disabled. Use only a trusted, root-owned checkout on a calibrated host. Read the [trial procedure and recovery limits](docs/r720.md) first.
+
 ## Dashboard preview
 
 ![Read-only iDRAC thermal monitoring dashboard showing CPU, GPU, control temperature, fan state, and VM GPU sources](docs/images/thermal-console-dashboard.jpg)

@@ -19,12 +19,14 @@ def request_local_auto():
     command = ["/usr/bin/ipmitool", "-I", "open", *spec.argv[1:]]
     if os.geteuid() != 0:
         command = ["/usr/bin/sudo", "-n", *command]
-    for attempt in range(3):
+    remaining = 3
+    while True:
         try:
             subprocess.run(command, stdin=subprocess.DEVNULL, check=True, timeout=6)
             return
         except (OSError, subprocess.SubprocessError):
-            if attempt == 2:
+            remaining -= 1
+            if not remaining:
                 raise
             time.sleep(1)
 
@@ -36,6 +38,7 @@ def exercise(fault, ttl, recover):
     if child == 0:
         try:
             reader.close()
+            writer.settimeout(ttl)
             if writer.recv(1) != b"+":
                 os._exit(2)
             writer.send(str(time.monotonic()).encode("ascii"))

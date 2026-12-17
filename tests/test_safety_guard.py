@@ -84,3 +84,17 @@ class FanGuardTests(unittest.TestCase):
         self.apply.return_value = False
         self.send(300)
         self.assertTrue(self.guard.tripped and self.guard.confirmed)
+
+    def test_denied_auto_never_trusts_old_readback(self):
+        self.auto.return_value = False
+        self.check.reset_mock()
+        self.guard.trip()
+        self.assertFalse(self.guard.confirmed)
+        self.check.assert_not_called()
+
+    def test_failed_write_recovers_once_and_blocks_reentry(self):
+        self.apply.side_effect = TimeoutError
+        self.send(400)
+        self.send(500)
+        self.apply.assert_called_once_with(400)
+        self.assertTrue(self.guard.tripped and self.guard.confirmed)

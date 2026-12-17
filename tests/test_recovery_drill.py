@@ -1,8 +1,11 @@
 import os
+import runpy
+import signal
+import recovery_drill
 import socket
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from recovery_drill import exercise, request_local_auto
 from safety_guard import watch_heartbeats
@@ -54,3 +57,40 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             request_local_auto()
         run.assert_not_called()
+
+    def test_local_driver_as_root_does_not_invoke_sudo(self):
+        with patch("recovery_drill.os.geteuid", return_value=0), patch("subprocess.run") as run:
+            request_local_auto()
+            self.assertEqual(run.call_args.args[0][:3], ["/usr/bin/ipmitool", "-I", "open"])
+
+    def test_sender_waits_for_supervisor_and_targets_only_itself(self):
+        # Use a fake process for the unsafe handshake paths. The healthy
+        # handshake and real signals also run against disposable children.
+        for ready in (b"?", b"+"):
+            with patch("recovery_drill.os") as child, patch("socket.socketpair") as pair:
+                child.fork.return_value = 0
+                child._exit.side_effect = SystemExit
+                pair.return_value = Mock(), Mock()
+                sender = pair.return_value[1]
+                sender.recv.return_value = ready
+                with self.assertRaises(SystemExit):
+                    exercise("freeze", 1, Mock())
+                if ready == b"+":
+                    child.kill.assert_called_once_with(child.getpid(), signal.SIGSTOP)
+                    sender.send.assert_called_once()
+                else:
+                    child.kill.assert_not_called()
+                    sender.send.assert_not_called()
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX")
+    def test_a_missing_heartbeat_is_not_a_successful_drill(self):
+        with patch("recovery_drill.watch_heartbeats", return_value=("timeout", 0, 1)):
+            with self.assertRaisesRegex(RuntimeError, "did not reproduce"):
+                exercise("freeze", 1, Mock())
+
+    def test_cli_defaults_to_simulation(self):
+        with patch("sys.argv", ["drill", "freeze"]), patch("subprocess.run") as run, \
+                patch("builtins.print") as output:
+            runpy.run_path(recovery_drill.__file__, run_name="__main__")
+            run.assert_not_called()
+            self.assertIn("simulated", output.call_args.args[0])

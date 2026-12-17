@@ -14,6 +14,10 @@
 > [!CAUTION]
 > 本軟體會傳送 raw IPMI 指令改變實體散熱狀態，並可能以 root 執行。它無法保證硬體安全或相容性。請在實際伺服器、iDRAC 韌體、GPU、sensor command 與持續負載上驗證，並保留獨立溫度告警及帶外管理能力。
 
+## R720 散熱測試
+
+選用的 [R720 主機控制器](r720_host.py) 在 Proxmox 讀取六個風扇的轉速，並透過 QEMU Guest Agent 監測虛擬機內的一張 V100。預設只預覽，安裝程式不會啟用此功能。請先閱讀[測試步驟與復原限制](docs/r720.md)，僅在完成校準的主機上使用由 root 管理且可信任的程式碼。
+
 ## Dashboard 預覽
 
 ![唯讀 iDRAC 溫度監控 dashboard，顯示 CPU、GPU、控制溫度、風扇狀態與 VM GPU 來源](docs/images/thermal-console-dashboard.jpg)
